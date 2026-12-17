@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "allow": [
+      "Bash(cp /codes/sglang-qwen4/python/sglang/srt/models/qwen2_moe.py /codes/sglang-qwen4/python/sglang/srt/models/qwen2_moe.py.bak && cp /codes/sglang-qwen4/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py /codes/sglang-qwen4/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py.bak && ls -la /codes/sglang-qwen4/python/sglang/srt/models/qwen2_moe.py.bak /codes/sglang-qwen4/benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py.bak)",
+      "Bash(cd /codes/sglang-qwen4 && python -m py_compile python/sglang/srt/models/qwen2_moe.py benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py && echo \"SYNTAX OK\")",
+      "Bash(cd /codes/sglang-qwen4 && python -m py_compile benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py && echo \"SYNTAX OK\" && git diff --stat -- python/sglang/srt/models/qwen2_moe.py benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py)",
+      "Bash(cd /codes/sglang-qwen4 && git diff -- python/sglang/srt/models/qwen2_moe.py)",
+      "Bash(cd /codes/sglang-qwen4 && git diff -- benchmark/kernels/fused_moe_triton/tuning_fused_moe_triton_sep.py)"
+    ]
+  }
+}
