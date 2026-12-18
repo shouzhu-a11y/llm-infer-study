@@ -1068,7 +1068,7 @@ class ExecMoe(msgspec.Struct):
     ] = 1.0
     expert_distribution_recorder_mode: A[
         Optional[Literal["stat", "stat_approx", "per_pass", "per_token"]],
-        "Mode of expert distribution recorder.",
+        "Mode of expert distribution recorder. per_pass saves every fifth forward pass.",
     ] = None
     expert_distribution_recorder_buffer_size: A[
         Optional[int],

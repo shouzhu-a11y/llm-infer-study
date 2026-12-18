@@ -1,4 +1,4 @@
-"""Draft forwards must not occupy the target expert-distribution window (#48603)."""
+"""Expert-distribution forward recording and sampling."""
 
 from sglang.test.ci.ci_register import register_cpu_ci
 
@@ -25,9 +25,10 @@ from sglang.srt.utils import Withable
 from sglang.test.test_utils import CustomTestCase
 
 
-def _batch(mode: ForwardMode = ForwardMode.DECODE):
+def _batch(mode: ForwardMode = ForwardMode.DECODE, *, batch_size: int = 1):
     return SimpleNamespace(
         forward_mode=mode,
+        batch_size=batch_size,
         extend_num_tokens=0,
         is_extend_in_batch=False,
     )
@@ -74,6 +75,8 @@ class TestDisabledForwardPass(CustomTestCase):
             gatherer.collect.return_value = {"global_physical_count": torch.zeros(1)}
         accumulator = Mock()
         accumulator.get_single_pass_gatherer_key.return_value = "primary"
+        accumulator.should_collect.return_value = True
+        recorder._per_pass = False
         recorder._recording = True
         recorder._disable_all = False
         recorder._record_current_pass = False
@@ -199,6 +202,96 @@ class TestDisabledForwardPass(CustomTestCase):
         self.assertIsNotNone(forward_src)
         self.assertIn("disable_this_region()", forward_src)
         self.assertIn("if self.is_draft_worker", forward_src)
+
+
+class TestPerPassSampling(CustomTestCase):
+    def _make_recorder(self, mode="per_pass"):
+        config = SimpleNamespace(
+            moe=SimpleNamespace(expert_distribution_recorder_mode=mode)
+        )
+        metadata = SimpleNamespace(num_layers=2, num_physical_experts=3)
+        with patch.object(expert_distribution, "get_device", return_value="cpu"):
+            gatherer = _SelectExpertsSinglePassGatherer(metadata, rank=0)
+        with (
+            patch.object(expert_distribution, "get_exec", return_value=config),
+            patch.object(expert_distribution, "get_eplb_group", return_value=None),
+            patch.object(
+                expert_distribution, "reports_expert_balancedness", return_value=False
+            ),
+            patch.object(
+                expert_distribution._SinglePassGatherer,
+                "init_new",
+                return_value=gatherer,
+            ),
+        ):
+            recorder = ExpertDistributionRecorder.init_new(metadata, rank=0)
+            recorder.start_record()
+        return recorder, gatherer
+
+    def test_every_fifth_pass_keeps_forward_entry_metadata_and_all_layers(self):
+        recorder, gatherer = self._make_recorder()
+        modes = {5: ForwardMode.EXTEND, 10: ForwardMode.DECODE, 15: ForwardMode.MIXED}
+        with (
+            patch.object(
+                expert_distribution, "should_record_forward_pass", return_value=True
+            ),
+            patch.object(gatherer, "reset", wraps=gatherer.reset) as reset,
+            patch.object(gatherer, "collect", wraps=gatherer.collect) as collect,
+        ):
+            for pass_id in range(1, 16):
+                batch = _batch(modes.get(pass_id, ForwardMode.DECODE), batch_size=pass_id)
+                with recorder.with_forward_pass(pass_id, batch):
+                    batch.batch_size = 32
+                    batch.forward_mode = ForwardMode.IDLE
+                    gatherer._data[0, 0] += pass_id
+                    gatherer._data[1, 2] += 1
+        self.assertEqual(reset.call_count, 3)
+        self.assertEqual(collect.call_count, 3)
+        records = recorder._accumulator._records
+        self.assertEqual([r["forward_pass_id"] for r in records], [5, 10, 15])
+        self.assertEqual([r["batch_size"] for r in records], [5, 10, 15])
+        self.assertEqual(
+            [r["forward_mode"] for r in records], ["extend", "decode", "mixed"]
+        )
+        for record in records:
+            self.assertEqual(
+                record["global_physical_count"].tolist(),
+                [[record["forward_pass_id"], 0, 0], [0, 0, 1]],
+            )
+
+    def test_balancedness_metrics_are_not_sampled(self):
+        recorder, _ = self._make_recorder()
+        accumulator = recorder._accumulator
+        with (
+            patch.object(
+                expert_distribution, "should_record_forward_pass", return_value=True
+            ),
+            patch.object(accumulator, "_enable", True),
+            patch.object(accumulator, "_append_utilization_rate") as append_metrics,
+        ):
+            for pass_id in range(1, 6):
+                with recorder.with_forward_pass(pass_id, _batch()):
+                    pass
+        self.assertEqual(
+            [call.args[0] for call in append_metrics.call_args_list], [1, 2, 3, 4, 5]
+        )
+        self.assertEqual([r["forward_pass_id"] for r in accumulator._records], [5])
+
+    def test_per_token_records_are_not_sampled(self):
+        recorder, gatherer = self._make_recorder(mode="per_token")
+        with (
+            patch.object(
+                expert_distribution, "should_record_forward_pass", return_value=True
+            ),
+            patch.object(
+                gatherer, "collect", return_value={"forward_mode": ForwardMode.DECODE.value}
+            ),
+        ):
+            with recorder.with_forward_pass(1, _batch()):
+                pass
+        records = recorder._accumulator._records
+        self.assertEqual(len(records), 1)
+        self.assertEqual(records[0]["forward_mode"], ForwardMode.DECODE.value)
 
 
 if __name__ == "__main__":

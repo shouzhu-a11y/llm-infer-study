@@ -95,13 +95,13 @@ class TestMegaMoEPrefillRecorder(unittest.TestCase):
 
     def test_recorder_skips_decode_and_commits_prefill(self):
         recorder = self._make_recorder()
-        recorder._on_forward_pass_start(_batch(ForwardMode.DECODE))
+        recorder._on_forward_pass_start(1, _batch(ForwardMode.DECODE))
         recorder._on_hook("on_select_experts", topk_ids=torch.tensor([[0]]))
-        recorder._on_forward_pass_end(1, {})
+        recorder._on_forward_pass_end(1, {}, None)
         recorder._single_pass_gatherers["primary"].on_select_experts.assert_not_called()
 
-        recorder._on_forward_pass_start(_batch(ForwardMode.EXTEND, extend_tokens=8192))
-        recorder._on_forward_pass_end(2, {})
+        recorder._on_forward_pass_start(2, _batch(ForwardMode.EXTEND, extend_tokens=8192))
+        recorder._on_forward_pass_end(2, {}, None)
         recorder._accumulator.append.assert_called_once()
 
     def test_eplb_counter_advances_only_on_global_prefill(self):
@@ -176,6 +176,7 @@ class TestMegaMoEPrefillRecorder(unittest.TestCase):
         gatherer.collect.return_value = {"global_physical_count": torch.zeros(1)}
         accumulator = Mock()
         accumulator.get_single_pass_gatherer_key.return_value = "primary"
+        accumulator.should_collect.return_value = True
         recorder._recording = True
         recorder._disable_all = False
         recorder._record_current_pass = False

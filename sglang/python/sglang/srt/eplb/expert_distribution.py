@@ -114,6 +114,7 @@ def _is_model_capture_mode() -> bool:
 # --------------------------------------- Entrypoint -----------------------------------------
 
 _OutputMode = Literal["file", "object"]
+_PER_PASS_SAMPLE_INTERVAL = 5
 EPLB_BALANCEDNESS_WINDOW_SIZES = (10, 100, 1000)
 
 
@@ -225,6 +226,7 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         self._recording = False
         self._disable_all = False
         self._record_current_pass = False
+        self._per_pass = get_exec().moe.expert_distribution_recorder_mode == "per_pass"
         self._current_forward_pass_id = Withable()
         self._current_layer_idx = Withable()
         self._current_debug_name = Withable()
@@ -256,11 +258,17 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
 
         outputs = {}
         with self._current_forward_pass_id.with_value(forward_pass_id):
-            self._on_forward_pass_start(forward_batch)
+            self._on_forward_pass_start(forward_pass_id, forward_batch)
+            batch_metadata = None
+            if self._record_current_pass and self._per_pass:
+                batch_metadata = dict(
+                    batch_size=forward_batch.batch_size,
+                    forward_mode=forward_batch.forward_mode.name.lower(),
+                )
             try:
                 yield outputs
             finally:
-                self._on_forward_pass_end(forward_pass_id, outputs)
+                self._on_forward_pass_end(forward_pass_id, outputs, batch_metadata)
 
     @contextmanager
     def disable_this_region(self):
@@ -272,22 +280,30 @@ class _ExpertDistributionRecorderReal(ExpertDistributionRecorder):
         finally:
             self._disable_all = previous_disable_all
 
-    def _on_forward_pass_start(self, forward_batch: ForwardBatch):
-        if not self._recording:
-            self._record_current_pass = False
-            return
-        self._record_current_pass = should_record_forward_pass(forward_batch)
+    def _on_forward_pass_start(self, forward_pass_id: int, forward_batch: ForwardBatch):
+        self._record_current_pass = (
+            self._recording
+            and should_record_forward_pass(forward_batch)
+            and self._accumulator.should_collect(forward_pass_id)
+        )
         if not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
             gatherer.reset()
             gatherer.on_forward_pass_start(forward_batch)
 
-    def _on_forward_pass_end(self, forward_pass_id: int, outputs: Dict[str, Any]):
+    def _on_forward_pass_end(
+        self,
+        forward_pass_id: int,
+        outputs: Dict[str, Any],
+        batch_metadata: Optional[Dict[str, Any]],
+    ):
         if not self._recording or not self._record_current_pass:
             return
         for gatherer_key, gatherer in self._single_pass_gatherers.items():
             single_pass_data = gatherer.collect()
+            if batch_metadata is not None:
+                single_pass_data.update(batch_metadata)
             self._accumulator.append(
                 forward_pass_id, gatherer_key, single_pass_data, outputs
             )
@@ -789,6 +805,9 @@ class _Accumulator(ABC):
     def get_single_pass_gatherer_key(self, debug_name: Optional[str]):
         return _SINGLE_PASS_GATHERER_KEY_PRIMARY
 
+    def should_collect(self, forward_pass_id: int) -> bool:
+        return True
+
     def append(
         self,
         forward_pass_id: int,
@@ -931,7 +950,14 @@ class _DequeCollection:
 class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._per_pass = get_exec().moe.expert_distribution_recorder_mode == "per_pass"
         self._records = []
+
+    def _should_sample(self, forward_pass_id: int) -> bool:
+        return not self._per_pass or forward_pass_id % _PER_PASS_SAMPLE_INTERVAL == 0
+
+    def should_collect(self, forward_pass_id: int) -> bool:
+        return self._enable or self._should_sample(forward_pass_id)
 
     def append(
         self,
@@ -941,6 +967,8 @@ class _DetailAccumulator(_UtilizationRateAccumulatorMixin):
         outputs: Dict[str, Any],
     ):
         super().append(forward_pass_id, gatherer_key, single_pass_data, outputs)
+        if not self._should_sample(forward_pass_id):
+            return
 
         def _process_object(obj):
             if isinstance(obj, torch.Tensor):
