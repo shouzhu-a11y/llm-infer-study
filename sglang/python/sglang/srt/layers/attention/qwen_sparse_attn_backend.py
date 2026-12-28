@@ -1796,19 +1796,18 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
-        is_fresh_unpadded = (
-            not any(prefix_lens) and sum(extend_lens) == q.shape[0] and q.shape[0] > 512
-        )
+        is_unpadded = sum(extend_lens) == q.shape[0]
         if not any(prefix_lens) and fp4_kv is None:
             q_contig = q.contiguous()
             k_valid = k[:num_valid_rows].contiguous()
             v_valid = v[:num_valid_rows].contiguous()
             output = None
-            if is_fresh_unpadded:
+            if is_unpadded:
                 from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
                     can_use_sparse_gqa_prefill_sm120,
                     sparse_gqa_prefill_sm120,
                 )
+
                 from sglang.srt.batch_invariant_ops import (
                     is_batch_invariant_mode_enabled,
                 )
@@ -1879,11 +1878,12 @@ class QwenSparseAttnBackend(AttentionBackend):
         )
         q_contig = q.contiguous()
         output = None
-        if is_fresh_unpadded:
+        if is_unpadded:
             from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
                 can_use_sparse_gqa_prefill_sm120,
                 sparse_gqa_prefill_sm120,
             )
+
             from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
 
             if (
@@ -1895,6 +1895,7 @@ class QwenSparseAttnBackend(AttentionBackend):
                     max_seqlen,
                     topk_indices,
                     cu_seqlens_q,
+                    cu_seqlens_k=cu_seqlens_k,
                 )
             ):
                 output = sparse_gqa_prefill_sm120(
@@ -1905,6 +1906,8 @@ class QwenSparseAttnBackend(AttentionBackend):
                     topk_indices,
                     cu_seqlens_q,
                     layer.scaling,
+                    cu_seqlens_k=cu_seqlens_k,
+                    max_seqlen_q=max(extend_lens, default=1),
                 )
         if output is None:
             output = sparse_gqa_fwd_interface_triton_ck(

@@ -795,7 +795,10 @@ register_kernel(
         backend=KernelBackend.JIT,
         target="sglang.kernels.ops.attention.sparse_gqa_prefill_sm120:sparse_gqa_prefill_sm120",
         capabilities=frozenset(
-            {CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0))}
+            {
+                CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9)),
+                CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0)),
+            }
         ),
     )
 )

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// SM120 sparse GQA prefill for 16 query heads, 2 KV heads, and head_dim 256.
+// SM89/SM120 sparse GQA prefill for 16 query heads, 2 KV heads, and head_dim 256.
 //
 // One warp owns one (query row, KV head) pair and walks the row's selected
 // tokens in blocks of 16:
@@ -16,7 +16,7 @@
 // warp) fits 16 warps per SM and keeps L1 large enough for shared K/V gathers.
 //
 // Preserves the exact arithmetic and reduction order of the Triton
-// `_sparse_gqa_prefill` kernel at BLOCK_N=16 (bit-identical on fresh prefills).
+// `_sparse_gqa_prefill` kernel at BLOCK_N=16 (bit-identical on SM120 fresh prefills).
 
 #pragma once
 
@@ -46,14 +46,16 @@ inline constexpr uint32_t kLog2e = 0x3FB8AA3Bu;  // matches Triton's 1.442695040
 
 struct Params {
   const __nv_bfloat16* q;     // [rows, 16, 256]
-  const uint8_t* k;           // [rows, 2, 256]
-  const uint8_t* v;           // [rows, 2, 256]
+  const uint8_t* k;           // [kv_rows, 2, 256], packed prefix + current chunk
+  const uint8_t* v;           // [kv_rows, 2, 256]
   __nv_bfloat16* out;         // [rows, 16, 256]
   const int32_t* indices;     // [rows, topk], positions inside the row's sequence
   const int64_t* cu_seqlens;  // [sequences + 1]
+  const int64_t* cu_seqlens_k;
   float scale;
   int32_t topk;
   int64_t rows;
+  int64_t kv_rows;
 };
 
 __device__ __forceinline__ float bf16_bits_to_float(uint32_t bits) {
@@ -127,8 +129,15 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
   const int64_t sequence_length = sequence_end - sequence_start;
   if (query_row >= sequence_length) return;
   const int64_t query = sequence_start + query_row;
+  const int64_t kv_start = p.cu_seqlens_k[sequence];
+  const int64_t kv_end = p.cu_seqlens_k[sequence + 1];
+  if (kv_start < 0 || kv_end < kv_start || kv_end > p.kv_rows) return;
+  const int64_t kv_length = kv_end - kv_start;
+  if (kv_length < sequence_length) return;
 
-  const int row_topk = min(p.topk, query_row + 1);
+  // Q contains only the current chunk; selected tokens address prefix + chunk.
+  const int64_t visible = kv_length - sequence_length + query_row + 1;
+  const int row_topk = static_cast<int>(min(static_cast<int64_t>(p.topk), visible));
   const int row_limit = min(p.topk, (row_topk + kBlock - 1) / kBlock * kBlock);
   const int blocks = (row_limit + kBlock - 1) / kBlock;
   const int slices = blocks * 2 * kSlices;
@@ -153,8 +162,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
 
   const int token_group = lane >> 3;
   const int copy_chunk = lane & 7;
-  const uint8_t* const k_rows = p.k + (sequence_start * kKvHeads + group) * (kDim * 2);
-  const uint8_t* const v_rows = p.v + (sequence_start * kKvHeads + group) * (kDim * 2);
+  const uint8_t* const k_rows = p.k + (kv_start * kKvHeads + group) * (kDim * 2);
+  const uint8_t* const v_rows = p.v + (kv_start * kKvHeads + group) * (kDim * 2);
   const int32_t* const index_row = p.indices + query * p.topk;
   const uint32_t ring = static_cast<uint32_t>(__cvta_generic_to_shared(ring_storage)) + warp * (kRing * kSlotBytes);
   int token[4] = {-1, -1, -1, -1};
@@ -173,7 +182,7 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
 #pragma unroll
         for (int i = 0; i < 4; ++i) {
           token[i] = position + i < p.topk ? index_row[position + i] : -1;
-          if (token[i] >= sequence_length) token[i] = -1;
+          if (token[i] >= kv_length) token[i] = -1;
           const uint32_t selected = __ballot_sync(0xffffffffu, token[i] >= 0);
           mask |=
               ((selected & 1u) | ((selected >> 4) & 0x10u) | ((selected >> 8) & 0x100u) | ((selected >> 12) & 0x1000u))
@@ -329,11 +338,13 @@ run(tvm::ffi::TensorView q,
     tvm::ffi::TensorView out,
     tvm::ffi::TensorView indices,
     tvm::ffi::TensorView cu_seqlens,
+    tvm::ffi::TensorView cu_seqlens_k,
     double scale,
     int64_t max_seqlen) {
   using host::RuntimeCheck;
   using host::TensorMatcher;
   host::SymbolicSize rows{"rows"};
+  host::SymbolicSize kv_rows{"kv_rows"};
   host::SymbolicDevice device;
   device.set_options<kDLCUDA>();
   TensorMatcher({rows, kQueryHeads, kDim})
@@ -346,7 +357,7 @@ run(tvm::ffi::TensorView q,
       .with_device(device)
       .ensure_alignment(alignof(__nv_bfloat16))
       .verify(out);
-  TensorMatcher({rows, kKvHeads, kDim})
+  TensorMatcher({kv_rows, kKvHeads, kDim})
       .with_dtype<__nv_bfloat16>()
       .with_device(device)
       .ensure_alignment(16)
@@ -358,6 +369,11 @@ run(tvm::ffi::TensorView q,
       .ensure_alignment(alignof(int32_t))
       .verify(indices);
   TensorMatcher({-1}).with_dtype<int64_t>().with_device(device).ensure_alignment(alignof(int64_t)).verify(cu_seqlens);
+  TensorMatcher({cu_seqlens.size(0)})
+      .with_dtype<int64_t>()
+      .with_device(device)
+      .ensure_alignment(alignof(int64_t))
+      .verify(cu_seqlens_k);
   const int64_t sequences = cu_seqlens.size(0) - 1;
   if (rows.unwrap() == 0) return;
   RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
@@ -370,9 +386,11 @@ run(tvm::ffi::TensorView q,
       .out = static_cast<__nv_bfloat16*>(out.data_ptr()),
       .indices = static_cast<const int32_t*>(indices.data_ptr()),
       .cu_seqlens = static_cast<const int64_t*>(cu_seqlens.data_ptr()),
+      .cu_seqlens_k = static_cast<const int64_t*>(cu_seqlens_k.data_ptr()),
       .scale = static_cast<float>(scale),
       .topk = static_cast<int32_t>(indices.size(1)),
       .rows = rows.unwrap(),
+      .kv_rows = kv_rows.unwrap(),
   };
   host::LaunchKernel(
       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
