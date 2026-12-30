@@ -385,6 +385,21 @@ class ExecKernel(msgspec.Struct):
             resolvable=True,
         ),
     ] = None
+    qsa_prefill_backend: A[
+        str,
+        Arg(
+            help=(
+                "Qwen4 QSA prefill kernel. 'auto' keeps the default SM89/SM120 "
+                "CUDA specialization or Triton. 'triton' bypasses CUDA JIT. "
+                "'sm120' selects the lookahead CUDA kernel. 'pair' shares KV "
+                "between adjacent queries for standard 4-token QSA blocks "
+                "(budget 2048, up to 32768 KV tokens per request). Unsupported "
+                "ordinary prefill inputs fall back to Triton. Decode and CP "
+                "keep their existing paths."
+            ),
+            choices=["auto", "triton", "sm120", "pair"],
+        ),
+    ] = "auto"
     dsv4_prefill_backend: A[
         str,
         Arg(

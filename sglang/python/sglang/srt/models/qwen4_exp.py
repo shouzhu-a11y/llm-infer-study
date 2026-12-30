@@ -2268,6 +2268,10 @@ class Qwen4ExpAttentionDecoderLayer(
                 hidden_states, positions, forward_batch
             )
 
+        if self.is_qsa and forward_batch.forward_mode == ForwardMode.EXTEND:
+            # Only the QSA indexer guarantees whole blocks followed by the
+            # visible causal tail. Shape alone cannot establish this contract.
+            attention_kwargs["qsa_expanded_blocks"] = True
         if gate is not None and "topk_indices" in attention_kwargs and q.is_cuda:
             attention_kwargs["output_gate"] = gate
             gate = None

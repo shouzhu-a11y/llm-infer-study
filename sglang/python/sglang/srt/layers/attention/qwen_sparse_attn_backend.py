@@ -36,6 +36,7 @@ from sglang.srt.layers.attention.qsa.metadata import (
     build_rope_position_matrix,
     compressed_decode_view,
 )
+from sglang.srt.layers.attention.qsa.prefill import QSAPrefill
 from sglang.srt.layers.attention.qsa.sparse_attn import (
     pack_qsa_prefill_kv,
     qwen_sparse_fa2_cu_seqlens_triton,
@@ -61,7 +62,7 @@ from sglang.srt.mem_cache.memory_pool import HybridLinearKVPool, MHATokenToKVPoo
 from sglang.srt.mem_cache.page_interleave_pool import PageInterleaveKVPoolMixin
 from sglang.srt.mem_cache.qsa_kv_pool import QSATokenToKVPool
 from sglang.srt.model_executor.forward_mode import ForwardMode
-from sglang.srt.runtime_context import get_spec, get_stream
+from sglang.srt.runtime_context import get_context, get_exec, get_spec, get_stream
 from sglang.srt.utils import (
     is_gfx95_supported,
     is_hip,
@@ -385,6 +386,11 @@ class QwenSparseAttnBackend(AttentionBackend):
     _kv_shard_pool: Optional[PageInterleaveKVPoolMixin] = None
 
     def __init__(self, runner=None) -> None:
+        self.qsa_prefill = QSAPrefill(
+            get_exec().kernel.qsa_prefill_backend
+            if get_context().is_config_namespace_published("exec")
+            else "auto"
+        )
         self.runner = runner
         self.token_to_kv_pool = getattr(runner, "token_to_kv_pool", None)
         self._fused_kv_pool_eligible = self._supports_fused_kv_pool(
@@ -1796,130 +1802,97 @@ class QwenSparseAttnBackend(AttentionBackend):
         if fp4_kv is not None and not save_kv_cache:
             raise NotImplementedError("FP4 QSA KV is read back from the cache")
         max_seqlen = max(sequence_lens, default=1)
-        is_unpadded = sum(extend_lens) == q.shape[0]
-        if not any(prefix_lens) and fp4_kv is None:
-            q_contig = q.contiguous()
-            k_valid = k[:num_valid_rows].contiguous()
-            v_valid = v[:num_valid_rows].contiguous()
-            output = None
-            if is_unpadded:
-                from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                    can_use_sparse_gqa_prefill_sm120,
-                    sparse_gqa_prefill_sm120,
-                )
-
-                from sglang.srt.batch_invariant_ops import (
-                    is_batch_invariant_mode_enabled,
-                )
-
-                if (
-                    not is_batch_invariant_mode_enabled()
-                    and can_use_sparse_gqa_prefill_sm120(
-                        q_contig,
-                        k_valid,
-                        v_valid,
-                        max_seqlen,
-                        topk_indices,
-                        cu_seqlens_q,
-                    )
-                ):
-                    output = sparse_gqa_prefill_sm120(
-                        q_contig,
-                        k_valid,
-                        v_valid,
-                        max_seqlen,
-                        topk_indices,
-                        cu_seqlens_q,
-                        layer.scaling,
-                    )
-            if output is None:
-                output = sparse_gqa_fwd_interface_triton(
-                    q_contig,
-                    k_valid,
-                    v_valid,
-                    max_seqlen,
-                    topk_indices,
-                    cu_seqlens_q,
-                    layer.scaling,
-                )
-            return self._pad_extend_output(output, num_output_rows)
-
-        # Current-chunk K/V has already been committed to the cache above.
-        pool = self.token_to_kv_pool
-        sequence_lens_tensor = torch.tensor(
-            sequence_lens, dtype=torch.int32, device=q.device
-        )
-        cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
-        req_to_token = self.req_to_token_pool.req_to_token
-        req_indices = forward_batch.req_pool_indices
-        if self._kv_shard_pool is not None:
-            # The getters return the KV-shard scratch; address it by batch row.
-            req_to_token = self._resolve_metadata(forward_batch).kv_shard_slot_table
-            req_indices = torch.arange(
-                req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
-            )
-        if fp4_kv is None:
-            k_cache = pool.layer_router.read(layer.layer_id).key()
-            v_cache = pool.layer_router.read(layer.layer_id).value()
-            kv_scales = (None, None)
+        max_q = max(extend_lens, default=1)
+        packed = any(prefix_lens) or fp4_kv is not None
+        q = q.contiguous()
+        if not packed:
+            k = k[:num_valid_rows].contiguous()
+            v = v[:num_valid_rows].contiguous()
+            cu_seqlens_k = cu_seqlens_q
         else:
-            k_cache, v_cache, kv_scales = fp4_kv
-        packed_k, packed_v = pack_qsa_prefill_kv(
-            k=k_cache,
-            v=v_cache,
-            req_to_token=req_to_token,
-            req_indices=req_indices,
-            cu_k=cu_seqlens_k,
-            total_k=sum(sequence_lens),
-            max_k=max_seqlen,
-            output_dtype=q.dtype,
-            k_scales=kv_scales[0],
-            v_scales=kv_scales[1],
-        )
-        q_contig = q.contiguous()
-        output = None
-        if is_unpadded:
-            from sglang.kernels.ops.attention.sparse_gqa_prefill_sm120 import (
-                can_use_sparse_gqa_prefill_sm120,
-                sparse_gqa_prefill_sm120,
+            # Current-chunk K/V has already been committed to the cache above.
+            pool = self.token_to_kv_pool
+            # Use the same device lengths as the ordinary QSA indexer. Avoid
+            # copying a Python list to the GPU at every layer of a packed batch.
+            sequence_lens_tensor = getattr(forward_batch, "seq_lens", None)
+            if sequence_lens_tensor is None:
+                sequence_lens_tensor = torch.tensor(
+                    sequence_lens, dtype=torch.int32, device=q.device
+                )
+            else:
+                sequence_lens_tensor = (
+                    sequence_lens_tensor[: len(sequence_lens)]
+                    .to(device=q.device, dtype=torch.int32)
+                    .contiguous()
+                )
+            cu_seqlens_k = F.pad(sequence_lens_tensor.cumsum(0), (1, 0)).contiguous()
+            req_to_token = self.req_to_token_pool.req_to_token
+            req_indices = forward_batch.req_pool_indices
+            if self._kv_shard_pool is not None:
+                # The getters return the KV-shard scratch; address it by batch row.
+                req_to_token = self._resolve_metadata(forward_batch).kv_shard_slot_table
+                req_indices = torch.arange(
+                    req_to_token.shape[0], dtype=req_indices.dtype, device=q.device
+                )
+            if fp4_kv is None:
+                k_cache = pool.layer_router.read(layer.layer_id).key()
+                v_cache = pool.layer_router.read(layer.layer_id).value()
+                kv_scales = (None, None)
+            else:
+                k_cache, v_cache, kv_scales = fp4_kv
+            k, v = pack_qsa_prefill_kv(
+                k=k_cache,
+                v=v_cache,
+                req_to_token=req_to_token,
+                req_indices=req_indices,
+                cu_k=cu_seqlens_k,
+                total_k=sum(sequence_lens),
+                max_k=max_seqlen,
+                output_dtype=q.dtype,
+                k_scales=kv_scales[0],
+                v_scales=kv_scales[1],
             )
 
-            from sglang.srt.batch_invariant_ops import is_batch_invariant_mode_enabled
-
-            if (
-                not is_batch_invariant_mode_enabled()
-                and can_use_sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
-                    max_seqlen,
+        output = self.qsa_prefill.try_cuda(
+            q,
+            k,
+            v,
+            topk_indices,
+            cu_seqlens_q,
+            cu_seqlens_k,
+            layer.scaling,
+            extend_lens=extend_lens,
+            sequence_lens=sequence_lens,
+            max_q=max_q,
+            max_k=max_seqlen,
+            packed=packed,
+            mode=forward_batch.forward_mode,
+            profile=self.qsa_profile,
+            expanded_blocks=kwargs.get("qsa_expanded_blocks", False),
+        )
+        if output is None:
+            if packed:
+                output = sparse_gqa_fwd_interface_triton_ck(
+                    q,
+                    k,
+                    v,
                     topk_indices,
                     cu_seqlens_q,
-                    cu_seqlens_k=cu_seqlens_k,
+                    cu_seqlens_k,
+                    sequence_lens_tensor,
+                    layer.scaling,
+                    max_q=max_q,
                 )
-            ):
-                output = sparse_gqa_prefill_sm120(
-                    q_contig,
-                    packed_k,
-                    packed_v,
+            else:
+                output = sparse_gqa_fwd_interface_triton(
+                    q,
+                    k,
+                    v,
                     max_seqlen,
                     topk_indices,
                     cu_seqlens_q,
                     layer.scaling,
-                    cu_seqlens_k=cu_seqlens_k,
-                    max_seqlen_q=max(extend_lens, default=1),
                 )
-        if output is None:
-            output = sparse_gqa_fwd_interface_triton_ck(
-                q_contig,
-                packed_k,
-                packed_v,
-                topk_indices,
-                cu_seqlens_q,
-                cu_seqlens_k,
-                sequence_lens_tensor,
-                layer.scaling,
-            )
         return self._pad_extend_output(output, num_output_rows)
 
     def prefetch_cp_kv(self, layer, k: torch.Tensor, v: torch.Tensor, forward_batch):

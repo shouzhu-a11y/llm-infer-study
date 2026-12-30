@@ -330,9 +330,8 @@ __global__ void __launch_bounds__(32 * kWarps, kMinBlocks) sparse_gqa_prefill_ke
   }
 }
 
-template <int kMinBlocks, int kAhead, bool kCacheL1, int kWarps>
-inline void
-run(tvm::ffi::TensorView q,
+inline Params checked_params(
+    tvm::ffi::TensorView q,
     tvm::ffi::TensorView k,
     tvm::ffi::TensorView v,
     tvm::ffi::TensorView out,
@@ -375,11 +374,11 @@ run(tvm::ffi::TensorView q,
       .ensure_alignment(alignof(int64_t))
       .verify(cu_seqlens_k);
   const int64_t sequences = cu_seqlens.size(0) - 1;
-  if (rows.unwrap() == 0) return;
+  if (rows.unwrap() == 0) return {};
   RuntimeCheck(sequences > 0 && sequences <= 65535 / kKvHeads, "Unsupported sparse GQA batch size");
   RuntimeCheck(max_seqlen > 0 && max_seqlen <= (1 << 20), "Unsupported sparse GQA sequence length");
   RuntimeCheck(indices.size(1) > 0 && indices.size(1) <= std::numeric_limits<int32_t>::max(), "Invalid topk");
-  const Params params{
+  return Params{
       .q = static_cast<const __nv_bfloat16*>(q.data_ptr()),
       .k = static_cast<const uint8_t*>(k.data_ptr()),
       .v = static_cast<const uint8_t*>(v.data_ptr()),
@@ -392,6 +391,22 @@ run(tvm::ffi::TensorView q,
       .rows = rows.unwrap(),
       .kv_rows = kv_rows.unwrap(),
   };
+}
+
+template <int kMinBlocks, int kAhead, bool kCacheL1, int kWarps>
+inline void
+run(tvm::ffi::TensorView q,
+    tvm::ffi::TensorView k,
+    tvm::ffi::TensorView v,
+    tvm::ffi::TensorView out,
+    tvm::ffi::TensorView indices,
+    tvm::ffi::TensorView cu_seqlens,
+    tvm::ffi::TensorView cu_seqlens_k,
+    double scale,
+    int64_t max_seqlen) {
+  const Params params = checked_params(q, k, v, out, indices, cu_seqlens, cu_seqlens_k, scale, max_seqlen);
+  if (params.rows == 0) return;
+  const int64_t sequences = cu_seqlens.size(0) - 1;
   host::LaunchKernel(
       dim3(static_cast<unsigned>((max_seqlen + kWarps - 1) / kWarps), static_cast<unsigned>(sequences * kKvHeads)),
       dim3(32 * kWarps),

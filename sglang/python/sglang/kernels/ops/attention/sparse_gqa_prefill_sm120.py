@@ -18,31 +18,26 @@ _KV_HEADS = 2
 _HEAD_DIM = 256
 _MAX_SEQLEN = 1 << 20
 _MAX_BATCH = 65535 // _KV_HEADS
-
-# Measured on SM120: 16 single-warp CTAs per SM, L1-cached K/V gather, 2 KB smem/warp.
-if True:
-    _MIN_BLOCKS = 16
-    _AHEAD = 0
-    _CACHE_L1 = True
-    _WARPS = 1
-else:
-    _MIN_BLOCKS = 12
-    _AHEAD = 1
-    _CACHE_L1 = True
-    _WARPS = 1
+_MIN_BLOCKS = 16
+_AHEAD = 0
+_CACHE_L1 = True
+_WARPS = 1
 
 
+# Preserve the deployed specialization for auto. The explicit sm120 option
+# uses the one-step lookahead measured alongside Pair V1.
 @cache_once
-def _jit_sparse_gqa_prefill_sm120_module() -> Module:
+def _jit_sparse_gqa_prefill_sm120_module(*, tuned: bool = False) -> Module:
+    min_blocks, ahead = (12, 1) if tuned else (_MIN_BLOCKS, _AHEAD)
     l1 = "true" if _CACHE_L1 else "false"
     return load_jit(
         "sparse_gqa_prefill_sm120",
-        f"{_MIN_BLOCKS}_{_AHEAD}_{l1}_{_WARPS}",
+        f"{min_blocks}_{ahead}_{l1}_{_WARPS}",
         cuda_files=["attention/sparse_gqa_prefill_sm120.cuh"],
         cuda_wrappers=[
             (
                 "run",
-                f"sglang::sparse_gqa_prefill_sm120::run<{_MIN_BLOCKS}, {_AHEAD}, {l1}, {_WARPS}>",
+                f"sglang::sparse_gqa_prefill_sm120::run<{min_blocks}, {ahead}, {l1}, {_WARPS}>",
             )
         ],
     )
@@ -124,6 +119,8 @@ def sparse_gqa_prefill_sm120(
     scale: float,
     cu_seqlens_k: torch.Tensor | None = None,
     max_seqlen_q: int | None = None,
+    *,
+    tuned: bool = False,
 ) -> torch.Tensor:
     """Packed sparse prefill, including prefixes; indices are sequence-local KV positions.
 
@@ -131,7 +128,7 @@ def sparse_gqa_prefill_sm120(
     fallbacks bitwise on SM120 with >512 query rows, within BF16 tolerance otherwise.
     """
     out = torch.empty_like(q)
-    _jit_sparse_gqa_prefill_sm120_module().run(
+    _jit_sparse_gqa_prefill_sm120_module(tuned=tuned).run(
         q,
         k,
         v,

@@ -246,13 +246,15 @@ def test_sparse_gqa_prefill_rejects_invalid_kv_boundaries(dtype, size):
     assert not can_use_sparse_gqa_prefill_sm120(q, k, k, 2, indices, cu_q, cu_k)
 
 
+@pytest.mark.parametrize("requested", ["auto", "triton", "sm120", "pair"])
 @pytest.mark.parametrize("prefix", [0, 65])
 @pytest.mark.parametrize("cache_dtype", [torch.bfloat16, torch.float8_e4m3fn])
 @pytest.mark.parametrize("batch_invariant", [False, True])
 @torch.inference_mode()
 def test_sparse_gqa_prefill_backend_dispatch(
-    prefix, cache_dtype, batch_invariant, monkeypatch
+    requested, prefix, cache_dtype, batch_invariant, monkeypatch
 ):
+    from sglang.kernels.ops.attention import sparse_gqa_prefill_pair as pair
     from sglang.kernels.ops.attention import sparse_gqa_prefill_sm120 as kernel
     from sglang.srt.layers.attention import qwen_sparse_attn_backend as backend_module
     from sglang.srt.model_executor.forward_mode import ForwardMode
@@ -278,9 +280,11 @@ def test_sparse_gqa_prefill_backend_dispatch(
         v_cache[loc.long()] = v[:total_q].to(cache_dtype)
 
     cache = SimpleNamespace(key=lambda: k_cache, value=lambda: v_cache)
-    backend = backend_module.QwenSparseAttnBackend.__new__(
-        backend_module.QwenSparseAttnBackend
-    )
+    with backend_module.get_context().override_server_args(
+        qsa_prefill_backend=requested
+    ):
+        backend = backend_module.QwenSparseAttnBackend()
+    backend.qsa_profile = SimpleNamespace(compress_ratio=4, budget=2048)
     backend._fused_kv_pool_eligible = False
     backend._fp4_kv = lambda _: None
     backend.token_to_kv_pool = SimpleNamespace(
@@ -300,17 +304,25 @@ def test_sparse_gqa_prefill_backend_dispatch(
     layer = SimpleNamespace(
         layer_id=0, tp_q_head_num=16, head_dim=256, scaling=256**-0.5
     )
+    # For these short requests all visible tokens belong to the selection.
+    width = 2051 if requested == "pair" else 67
     indices = torch.cat(
         [
             torch.where(
-                torch.arange(67, device="cuda")[None, :]
+                torch.arange(width, device="cuda")[None, :]
                 <= p + torch.arange(n, device="cuda")[:, None],
-                torch.arange(67, device="cuda")[None, :],
+                torch.arange(width, device="cuda")[None, :],
                 -1,
             )
             for n, p in zip(q_lens, [prefix, 0])
         ]
     ).int()
+    paired = Mock(wraps=pair.sparse_gqa_prefill_pair)
+    monkeypatch.setattr(pair, "sparse_gqa_prefill_pair", paired)
+    fresh = Mock(wraps=backend_module.sparse_gqa_fwd_interface_triton)
+    chunk = Mock(wraps=backend_module.sparse_gqa_fwd_interface_triton_ck)
+    monkeypatch.setattr(backend_module, "sparse_gqa_fwd_interface_triton", fresh)
+    monkeypatch.setattr(backend_module, "sparse_gqa_fwd_interface_triton_ck", chunk)
     dispatch = Mock(wraps=kernel.sparse_gqa_prefill_sm120)
     monkeypatch.setattr(kernel, "sparse_gqa_prefill_sm120", dispatch)
     monkeypatch.setattr(
@@ -322,10 +334,20 @@ def test_sparse_gqa_prefill_backend_dispatch(
         "sglang.srt.layers.attention.qsa.sparse_attn.is_batch_invariant_mode_enabled",
         lambda: batch_invariant,
     )
-    actual = backend._forward_extend(
-        q, new_k, new_v, layer, batch, topk_indices=indices
+    actual = backend.forward_extend(
+        q, new_k, new_v, layer, batch, topk_indices=indices, qsa_expanded_blocks=True
     )
-    assert dispatch.call_count == (0 if batch_invariant else 1)
+    triton = batch_invariant or requested == "triton"
+    assert fresh.call_count == int(triton and not prefix)
+    assert chunk.call_count == int(triton and bool(prefix))
+    if chunk.called:
+        assert chunk.call_args.kwargs["max_q"] == max(q_lens)
+    assert paired.call_count == int(not triton and requested == "pair")
+    assert dispatch.call_count == int(not triton and requested in ("auto", "sm120"))
+    if dispatch.called:
+        assert dispatch.call_args.kwargs["tuned"] == (requested == "sm120")
+    assert sum(backend.qsa_prefill.rows.values()) == total_q
+    assert bool(backend.qsa_prefill.workspace_bytes) == paired.called
     assert torch.count_nonzero(actual[total_q:]) == 0
     actual = actual.view(-1, 16, 256)
 
@@ -335,7 +357,7 @@ def test_sparse_gqa_prefill_backend_dispatch(
         logical_k, logical_v = new_k[:total_q], new_v[:total_q]
     q_start, k_start = 0, 0
     for q_len, kv_len in zip(q_lens, kv_lens):
-        selected = indices[q_start : q_start + q_len]
+        selected = indices[q_start : q_start + q_len, :kv_len]
         keys = (
             logical_k[k_start + selected.clamp_min(0).long()]
             .repeat_interleave(8, dim=2)
@@ -357,6 +379,260 @@ def test_sparse_gqa_prefill_backend_dispatch(
         )
         q_start += q_len
         k_start += kv_len
+
+
+@pytest.mark.parametrize("prefix", [0, 4098, 32764])
+@torch.inference_mode()
+def test_qwen4_pair_fp4_cache(prefix):
+    # Exercise the real model-to-backend handoff without loading a checkpoint.
+    # Feed a pre-populated physical FP4 pool and synthetic projections/indexer.
+    from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
+    from sglang.srt.layers.attention.qwen_sparse_attn_backend import (
+        QwenSparseAttnBackend,
+    )
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+    from sglang.srt.models.qwen4_exp import Qwen4ExpAttentionDecoderLayer
+    from sglang.srt.runtime_context import get_context
+
+    n = 5
+    total = prefix + n
+    gen = torch.Generator(device="cuda").manual_seed(124)
+    q = (torch.randn(n, 16, 256, generator=gen, device="cuda") * 0.2).bfloat16()
+    loc = torch.randperm(total, device="cuda", generator=gen)
+    codes = [
+        torch.randint(
+            0, 256, (total, 2, 128), generator=gen, device="cuda", dtype=torch.uint8
+        )
+        for _ in range(2)
+    ]
+    scales = tuple(
+        (torch.rand(total, 2, 16, device="cuda", generator=gen) * 0.03 + 0.01)
+        .to(torch.float8_e4m3fn)
+        .view(torch.uint8)
+        for _ in range(2)
+    )
+    k, v = [
+        dequantize_compressed_kv_fp4(x, sf).bfloat16()[loc]
+        for x, sf in zip(codes, scales)
+    ]
+    positions = prefix + torch.arange(n, device="cuda")
+    lengths = torch.tensor([total], dtype=torch.int32, device="cuda")
+    block_ids = torch.arange(512, device="cuda", dtype=torch.int32).expand(n, -1)
+    visible_blocks = ((positions + 1) // 4)[:, None]
+    # Last 512 complete blocks plus the independently visible tail.
+    blocks = torch.where(block_ids < visible_blocks, visible_blocks - 1 - block_ids, -1)
+    indices = expand_qsa_block_indices(
+        blocks.int(), positions, lengths.expand(n), 4, 2048
+    )
+    batch = SimpleNamespace(
+        forward_mode=ForwardMode.EXTEND,
+        attn_cp_metadata=None,
+        extend_seq_lens_cpu=[n],
+        seq_lens_cpu=[total],
+        seq_lens=lengths,
+        extend_seq_lens=torch.tensor([n], device="cuda", dtype=torch.int32),
+        out_cache_loc=loc[prefix:],
+        req_pool_indices=torch.tensor([0], device="cuda", dtype=torch.int32),
+    )
+    layer = SimpleNamespace(layer_id=0, tp_q_head_num=16, head_dim=256, scaling=1 / 16)
+    store = Mock()
+    with get_context().override_server_args(qsa_prefill_backend="pair"):
+        backend = QwenSparseAttnBackend()
+        backend.qsa_profile = SimpleNamespace(compress_ratio=4, budget=2048)
+        backend.token_to_kv_pool = SimpleNamespace(
+            layer_router=SimpleNamespace(layer=lambda _: SimpleNamespace(store=store))
+        )
+        backend.req_to_token_pool = SimpleNamespace(req_to_token=loc.int()[None, :])
+        backend._fp4_kv = lambda _: (*codes, scales)
+        decoder = SimpleNamespace(
+            is_qsa=True,
+            alt_stream=None,
+            kv_fp4_quant=False,
+            _prepare_qkv_gate=lambda **kwargs: (q, k[-n:], v[-n:], None),
+            _compute_qsa_topk_indices=lambda *args: indices,
+            attn=lambda q, k, v, batch, **kw: backend.forward_extend(
+                q, k, v, layer, batch, **kw
+            ),
+            o_proj=lambda x: (x, None),
+        )
+        actual = Qwen4ExpAttentionDecoderLayer.self_attention(
+            decoder, positions, q, batch
+        )
+    store.assert_called_once()
+    if total > 32768:
+        assert backend.qsa_prefill.calls == {"triton_chunk": 1}
+        assert backend.qsa_prefill.fallbacks == {"kv_exceeds_32768": 1}
+    else:
+        assert backend.qsa_prefill.calls == {"pair": 1}
+    ref = sparse_gqa_fwd_interface_triton_ck(
+        q,
+        k,
+        v,
+        indices,
+        torch.tensor([0, n], device="cuda"),
+        torch.tensor([0, total], device="cuda"),
+        lengths,
+        1 / 16,
+        max_q=n,
+    )
+    torch.testing.assert_close(actual.view_as(ref), ref, atol=2e-3, rtol=2e-2)
+
+
+def _pair_inputs():
+    from sglang.srt.layers.attention.qsa.kernel import expand_qsa_block_indices
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    # Fresh, empty, straddling 2052, disjoint, shared 3/4 tail, singleton.
+    lengths = [3, 0, 5, 2, 2, 1]
+    prefixes = [0, 4, 2049, 4096, 32766, 8200]
+    kv_lens = [p + n for p, n in zip(prefixes, lengths)]
+    blocks = torch.full((sum(lengths), 512), -1, dtype=torch.int32)
+    positions, limits = [], []
+    for n, prefix in zip(lengths, prefixes):
+        for offset in range(n):
+            pos = prefix + offset
+            count = min(512, (pos + 1) // 4)
+            start = (pos + 1) // 4 - count if prefix == 32766 else 0
+            if prefix == 4096 and offset:
+                start = 512
+            blocks[len(positions), :count] = torch.arange(start, start + count).flip(0)
+            positions.append(pos)
+            limits.append(prefix + n)
+    indices = expand_qsa_block_indices(
+        blocks.cuda(),
+        torch.tensor(positions, device="cuda"),
+        torch.tensor(limits, device="cuda"),
+        compress_ratio=4,
+        token_topk=2048,
+    )
+    gen = torch.Generator(device="cuda").manual_seed(314)
+    q = (
+        0.2 * torch.randn(sum(lengths), 16, 256, device="cuda", generator=gen)
+    ).bfloat16()
+    k, v = [_kv(sum(kv_lens), False, gen) for _ in range(2)]
+    cu_q = torch.tensor([0, *accumulate(lengths)], device="cuda")
+    cu_k = torch.tensor([0, *accumulate(kv_lens)], device="cuda")
+    args = (q, k, v, indices, cu_q, cu_k, 1 / 16)
+    kwargs = dict(
+        extend_lens=lengths,
+        sequence_lens=kv_lens,
+        max_q=max(lengths),
+        max_k=max(kv_lens),
+        packed=True,
+        mode=ForwardMode.EXTEND,
+        profile=SimpleNamespace(compress_ratio=4, budget=2048),
+        expanded_blocks=True,
+    )
+    return args, kwargs
+
+
+@torch.inference_mode()
+def test_pair_packed_sparse_reference_and_workspace():
+    from sglang.srt.layers.attention.qsa.prefill import QSAPrefill
+
+    op = QSAPrefill("pair")
+    args, kwargs = _pair_inputs()
+    q, k, v, indices, cu_q, cu_k, scale = args
+    out = op.try_cuda(*args, **kwargs)
+    q_bounds, k_bounds = cu_q.tolist(), cu_k.tolist()
+    for i, (lo, hi) in enumerate(zip(q_bounds, q_bounds[1:])):
+        for row in range(lo, hi):
+            ids = indices[row]
+            ids = ids[ids >= 0].long() + k_bounds[i]
+            keys, values = k[ids].float(), v[ids].float()
+            scores = torch.einsum("ghd,kgd->ghk", q[row].float().view(2, 8, 256), keys)
+            ref = torch.einsum("ghk,kgd->ghd", (scores * scale).softmax(-1), values)
+            torch.testing.assert_close(
+                out[row].float(), ref.view(16, 256), atol=1e-3, rtol=2e-2
+            )
+
+    # Stream-local plans may be reused across layers, never across concurrent streams.
+    plan = op._workspace(q, len(q_bounds) - 1)
+    assert op._workspace(q[:1], 1) is plan
+    assert op.workspace_bytes == plan.nbytes
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        other = op.try_cuda(*args, **kwargs)
+        assert op._workspace(q, len(q_bounds) - 1).data_ptr() != plan.data_ptr()
+    again = op.try_cuda(*args, **kwargs)
+    torch.cuda.current_stream().wait_stream(stream)
+    assert torch.equal(out, other) and torch.equal(out, again)
+    assert op.workspace_bytes == 2 * plan.nbytes
+    larger = op._workspace(q, q.shape[0])
+    assert larger.shape[0] == q.shape[0]
+    assert op.workspace_bytes == plan.nbytes + larger.nbytes
+
+
+@torch.inference_mode()
+def test_pair_guards_and_mixed(monkeypatch):
+    from sglang.srt.layers.attention.qsa.prefill import QSAPrefill
+    from sglang.srt.model_executor.forward_mode import ForwardMode
+
+    op = QSAPrefill("pair")
+    args, kwargs = _pair_inputs()
+    for reason, changes in (
+        ("untrusted_indices", dict(expanded_blocks=False)),
+        ("qsa_layout", dict(profile=SimpleNamespace(compress_ratio=2, budget=2048))),
+        ("qsa_layout", dict(profile=None)),
+        ("kv_exceeds_32768", dict(max_k=32769)),
+        ("sequence_lengths", dict(sequence_lens=[1])),
+        ("row_count", dict(extend_lens=[1])),
+    ):
+        assert op.try_cuda(*args, **{**kwargs, **changes}) is None
+        assert op.fallbacks[reason] > 0
+    q, k, v, idx, *rest = args
+    assert op.try_cuda(q, k, v, idx[:, :512].contiguous(), *rest, **kwargs) is None
+    assert op.fallbacks["qsa_layout"] == 3
+    assert op.try_cuda(q[:, :8].contiguous(), k, v, idx, *rest, **kwargs) is None
+    assert op.fallbacks["unsupported_cuda_inputs"] == 1
+    with monkeypatch.context() as patch:
+        patch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+        assert op.try_cuda(*args, **kwargs) is None
+    assert op.fallbacks["stream_capture"] == 1
+    assert op.try_cuda(*args, **{**kwargs, "mode": ForwardMode.MIXED}) is not None
+    assert op.calls["sm120_16_0"] == 1
+    assert op.workspace_bytes == 0
+
+
+@torch.inference_mode()
+def test_pair_ffi_checks_and_graph_replay():
+    from sglang.kernels.ops.attention.sparse_gqa_prefill_pair import (
+        PLAN_WORDS,
+        sparse_gqa_prefill_pair,
+    )
+
+    (q, k, v, idx, cq, ck, scale), kw = _pair_inputs()
+    plan = torch.empty(
+        ((q.shape[0] + cq.numel() - 1) // 2, PLAN_WORDS),
+        dtype=torch.int32,
+        device="cuda",
+    )
+
+    def run(workspace):
+        return sparse_gqa_prefill_pair(
+            q, k, v, idx, cq, ck, workspace, scale, kw["max_q"], kw["max_k"]
+        )
+
+    with pytest.raises(RuntimeError, match="workspace is too small"):
+        run(plan[:-1])
+    # Test the lower-level op on stable graph-owned addresses. The serving
+    # dispatcher separately guards its resizable workspace during capture.
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        original = run(plan)
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            result = run(plan)
+        idx[-1, :2048] = torch.arange(2048, 4096, device="cuda", dtype=torch.int32)
+        changed = run(plan)
+        plan.zero_()
+        result.fill_(torch.nan)
+        graph.replay()
+    torch.cuda.current_stream().wait_stream(stream)
+    assert not torch.equal(original[-1], changed[-1])
+    assert torch.equal(result, changed)
 
 
 if __name__ == "__main__":

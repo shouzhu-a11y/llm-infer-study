@@ -789,16 +789,18 @@ for _op, _module in (
         )
     )
 del _op, _module
-register_kernel(
-    KernelSpec(
-        op="attention.sparse_gqa_prefill_sm120",
-        backend=KernelBackend.JIT,
-        target="sglang.kernels.ops.attention.sparse_gqa_prefill_sm120:sparse_gqa_prefill_sm120",
-        capabilities=frozenset(
-            {
-                CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9)),
-                CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0)),
-            }
-        ),
+for _op in ("sparse_gqa_prefill_sm120", "sparse_gqa_prefill_pair"):
+    register_kernel(
+        KernelSpec(
+            op=f"attention.{_op}",
+            backend=KernelBackend.JIT,
+            target=f"sglang.kernels.ops.attention.{_op}:{_op}",
+            capabilities=frozenset(
+                {
+                    CapabilityRequirement.cuda(min_sm=(8, 9), max_sm=(8, 9)),
+                    CapabilityRequirement.cuda(min_sm=(12, 0), max_sm=(12, 0)),
+                }
+            ),
+        )
     )
-)
+del _op

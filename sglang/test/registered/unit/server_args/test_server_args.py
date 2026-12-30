@@ -974,6 +974,17 @@ class TestPrepareServerArgs(CustomTestCase):
         ):
             ServerArgs(model_path="dummy").resolve_once()
 
+    def test_qsa_prefill_backend_cli_choices(self):
+        parser = server_args_module.argparse.ArgumentParser()
+        ServerArgs.add_cli_args(parser)
+        base = ["--model-path", "dummy-model"]
+        self.assertEqual(parser.parse_args(base).qsa_prefill_backend, "auto")
+        for name in ("auto", "triton", "sm120", "pair"):
+            args = parser.parse_args(base + ["--qsa-prefill-backend", name])
+            self.assertEqual(args.qsa_prefill_backend, name)
+        with self.assertRaises(SystemExit):
+            parser.parse_args(base + ["--qsa-prefill-backend", "unknown"])
+
     def test_dsv4_prefill_backend_cli_choices(self):
         parser = server_args_module.argparse.ArgumentParser()
         ServerArgs.add_cli_args(parser)
