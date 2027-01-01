@@ -4,7 +4,7 @@ The detailed-annotation aggregates are folded into SGLang's existing per-forward
 span (see ``sglang.srt.observability.profile_utils.build_step_span_name``): the
 per-phase ``sq``/``sqsq``/``sqsk``/``sk`` terms (with the context/generation split
 for MIXED) are appended and are self-contained, so ``sq`` is emitted even where it
-duplicates the base label's ``bs``/``toks``.
+matches the batch size or the sum of the per-request token counts.
 """
 
 import unittest
@@ -88,7 +88,7 @@ class TestStepSpanDetailedAnnotations(CustomTestCase):
         )
         self.assertEqual(
             self._name(fb),
-            "step[EXTEND bs=2 toks=12 c_sq=12 c_sqsq=80 c_sqsk=120 c_sk=20]",
+            "step[EXTEND bs=2 toks=8,4 kvs=2,6 c_sq=12 c_sqsq=80 c_sqsk=120 c_sk=20]",
         )
 
     def test_mixed_batch_splits_context_and_generation(self):
@@ -241,7 +241,11 @@ class TestStepSpanGating(CustomTestCase):
             extend_seq_lens_cpu=[4],
             extend_prefix_lens_cpu=[0],
         )
-        self.assertEqual(build_step_span_name(fb), "step[EXTEND bs=1 toks=4]")
+        self.assertEqual(build_step_span_name(fb), "step[EXTEND bs=1 toks=4 kvs=0]")
+
+    def test_extend_without_cpu_lengths_uses_batch_total(self):
+        fb = _fb(ForwardMode.EXTEND, batch_size=2, extend_num_tokens=12)
+        self.assertEqual(build_step_span_name(fb), "step[EXTEND bs=2 toks=12]")
 
 
 class TestDetailedAnnotationsToggle(CustomTestCase):

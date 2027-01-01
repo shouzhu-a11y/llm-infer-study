@@ -484,11 +484,17 @@ def build_step_span_name(
         stage = "VERIFY"
     else:
         stage = mode.name
+    base = f"step[{stage} bs={bs}"
     if mode == ForwardMode.EXTEND:
-        ext_toks = forward_batch.extend_num_tokens or 0
-        base = f"step[{stage} bs={bs} toks={ext_toks}"
-    else:
-        base = f"step[{stage} bs={bs}"
+        extend_lens = forward_batch.extend_seq_lens_cpu
+        prefix_lens = forward_batch.extend_prefix_lens_cpu
+        if extend_lens is not None and prefix_lens is not None:
+            toks = ",".join(map(str, extend_lens))
+            kvs = ",".join(map(str, prefix_lens))
+            base += f" toks={toks} kvs={kvs}"
+        else:
+            # GPU-only batches have no host lengths. Avoid synchronizing for a label.
+            base += f" toks={forward_batch.extend_num_tokens or 0}"
 
     if detailed_annotations:
         suffix = build_detailed_annotation_suffix(forward_batch)

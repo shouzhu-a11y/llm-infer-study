@@ -249,7 +249,9 @@ curl -X POST http://127.0.0.1:30000/start_profile \
 
 Set `detailed_annotations` to `true` to fold per-iteration aggregates into SGLang's existing per-forward `step[...]` span. For every execution step that runs while profiling is active, SGLang augments that step's marker on the GPU stream with the request and KV-length distribution of the step, so you can reconstruct compute and memory bounds directly from the trace without per-request details.
 
-All four per-request aggregates are appended, prefixed by phase — `c_` for context (prefill) and `g_` for generation (decode). The per-phase `sq` is always emitted so each `step[...]` label is self-contained for roofline analysis, even where it duplicates the base label's `bs` (decode) or `toks` (prefill):
+An `EXTEND` span lists each request's new token count (`toks`) and existing prefix KV length in tokens (`kvs`) in batch order, even when detailed annotations are off. When only GPU lengths are available, the label reports the batch total in `toks` and omits `kvs`.
+
+Detailed annotations append four aggregates per phase, prefixed with `c_` for context (prefill) and `g_` for generation (decode).
 
 - `sq`: total query tokens (`Σ N_Q`)
 - `sqsq`: sum of squared query tokens per request (`Σ N_Q²`)
@@ -259,7 +261,7 @@ All four per-request aggregates are appended, prefixed by phase — `c_` for con
 A pure prefill (`EXTEND`) or decode (`DECODE`) forward emits a single group; a mixed forward emits both, with `c=`/`g=` request counts. Example labels:
 
 ```text
-step[EXTEND bs=1 toks=1025 c_sq=1025 c_sqsq=1050625 c_sqsk=1050625 c_sk=1025]
+step[EXTEND bs=1 toks=1025 kvs=0 c_sq=1025 c_sqsq=1050625 c_sqsk=1050625 c_sk=1025]
 step[DECODE bs=64 g_sq=64 g_sqsq=64 g_sqsk=100032 g_sk=100032]
 step[MIXED bs=66 c=2 g=64 c_sq=2048 c_sk=2048 c_sqsq=2097152 c_sqsk=2097152 g_sq=64 g_sk=65600 g_sqsq=64 g_sqsk=65600]
 ```
